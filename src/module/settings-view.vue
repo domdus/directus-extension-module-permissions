@@ -263,10 +263,12 @@ async function runCleanup() {
 
 	try {
 		result.value = await cleanupExtensionData();
-		confirmOpen.value = false;
 	} catch (error: any) {
 		errorMessage.value =
 			error?.response?.data?.errors?.[0]?.message || error?.message || 'Cleanup failed';
+	} finally {
+		// The outcome, or the error, shows on the page behind the dialog.
+		confirmOpen.value = false;
 	}
 }
 </script>

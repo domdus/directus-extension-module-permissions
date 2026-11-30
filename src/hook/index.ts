@@ -154,21 +154,19 @@ function getCollectionsPayload(payload: unknown): { list: any[]; wrap?: (list: a
 	return null;
 }
 
-async function readModulePermissionsConfig(database: any): Promise<ModulePermissionsConfig> {
+/** In a transaction Postgres aborts everything after a failed query, so a missing column is checked first. */
+async function readStoredField(db: any, field: string): Promise<unknown> {
 	try {
-		const row = await database('directus_settings').select(MODULE_PERMISSIONS_FIELD).first();
-		return parsePermissionsField(row?.[MODULE_PERMISSIONS_FIELD]);
+		if (db.isTransaction && !(await db.schema.hasColumn('directus_settings', field))) return null;
+		const row = await db('directus_settings').select(field).first();
+		return row?.[field] ?? null;
 	} catch {
-		return {
-			...EMPTY_MODULE_PERMISSIONS,
-			rules: [],
-			homes: [],
-			collections: [],
-			sidebar_panels: [],
-			sidebar_modes: [],
-			users: { own_role_only: [], roles: [], hide_navigation: [] },
-		};
+		return null;
 	}
+}
+
+async function readModulePermissionsConfig(db: any): Promise<ModulePermissionsConfig> {
+	return parsePermissionsField(await readStoredField(db, MODULE_PERMISSIONS_FIELD));
 }
 
 function resolveConfig(dbConfig: ModulePermissionsConfig, payloadValue: unknown): ModulePermissionsConfig {
@@ -279,15 +277,22 @@ export default defineHook(({ filter, action, init }, { services, database, getSc
 			return payload;
 		}
 
+		// Internal reads have no accountability (requests always do), e.g. the snapshot for a revision.
+		// They need the stored value: a revision of a filtered one would lose the rules when reverted.
+		if (!accountability) return payload;
+
 		const rows = getSettingsRows(payload);
 		if (!rows?.length) return payload;
 
-		const access = await resolveUserAccessContext(database, accountability);
+		// Reads inside a transaction must use its connection; on SQLite there is no other one.
+		const db = context?.database ?? database;
+
+		const access = await resolveUserAccessContext(db, accountability);
 
 		// Directus 12.2+ minimal app access omits custom settings fields from the
 		// payload, so prefer the DB. Directus 11 still allowlists the field — if
 		// knex returns an unparsed JSON string, fall back to the payload value.
-		const dbConfig = await readModulePermissionsConfig(database);
+		const dbConfig = await readModulePermissionsConfig(db);
 
 		for (const row of rows) {
 			if (!row || typeof row !== 'object') continue;
@@ -335,10 +340,11 @@ export default defineHook(({ filter, action, init }, { services, database, getSc
 		const wrapped = getCollectionsPayload(payload);
 		if (!wrapped?.list?.length) return payload;
 
-		const config = await readModulePermissionsConfig(database);
+		const db = context?.database ?? database;
+		const config = await readModulePermissionsConfig(db);
 		if (!config.collections.length) return payload;
 
-		const access = await resolveUserAccessContext(database, accountability);
+		const access = await resolveUserAccessContext(db, accountability);
 		const nextList = applyCollectionVisibility(wrapped.list, config, access);
 		return wrapped.wrap ? wrapped.wrap(nextList) : nextList;
 	});
@@ -359,8 +365,9 @@ export default defineHook(({ filter, action, init }, { services, database, getSc
 		const wrapped = getRolesPayload(payload);
 		if (!wrapped?.list?.length) return payload;
 
-		const config = await readModulePermissionsConfig(database);
-		const access = await resolveUserAccessContext(database, accountability);
+		const db = context?.database ?? database;
+		const config = await readModulePermissionsConfig(db);
+		const access = await resolveUserAccessContext(db, accountability);
 		const ownRoleOnly = resolveUsersOwnRoleOnly(config, access);
 
 		if (!ownRoleOnly && !(config.users?.roles?.length > 0)) {
